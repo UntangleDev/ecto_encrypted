@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - elixir: "1.15.8"
+            otp: "26.2"
+            dependency_set: ecto-3.11
+            ecto_requirement: "~> 3.11.0"
+            ecto_sql_requirement: "~> 3.11.0"
+            unlock_ecto: true
+          - elixir: "1.20.2"
+            otp: "28.3"
+            dependency_set: locked
+            ecto_requirement: "~> 3.11"
+            ecto_sql_requirement: "~> 3.11"
+            unlock_ecto: false
+
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ecto_encrypted_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/ecto_encrypted_test
+      ECTO_ENCRYPTED_ECTO_REQUIREMENT: ${{ matrix.ecto_requirement }}
+      ECTO_ENCRYPTED_ECTO_SQL_REQUIREMENT: ${{ matrix.ecto_sql_requirement }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          elixir-version: ${{ matrix.elixir }}
+          otp-version: ${{ matrix.otp }}
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            deps
+            _build
+          key: ${{ runner.os }}-otp-${{ matrix.otp }}-elixir-${{ matrix.elixir }}-${{ matrix.dependency_set }}-${{ hashFiles('mix.lock') }}
+
+      - if: matrix.unlock_ecto
+        run: mix deps.unlock --all
+      - run: mix deps.get
+      - run: mix format --check-formatted
+      - run: MIX_ENV=test mix compile --warnings-as-errors
+      - run: mix credo --strict
+      - run: MIX_ENV=test mix test
+      - if: matrix.elixir == '1.20.2'
+        run: MIX_ENV=test mix dialyzer
+      - if: matrix.elixir == '1.20.2'
+        run: mix hex.audit
+
+  package:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          elixir-version: "1.20.2"
+          otp-version: "28.3"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            deps
+            _build
+          key: ${{ runner.os }}-package-${{ hashFiles('mix.lock') }}
+
+      - run: mix deps.get
+      - run: mix compile --warnings-as-errors
+      - run: mix docs --warnings-as-errors
+      - run: mix hex.build

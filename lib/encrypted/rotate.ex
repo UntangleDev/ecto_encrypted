@@ -1,0 +1,311 @@
+defmodule Encrypted.Rotate do
+  @moduledoc """
+  Re-encrypts one encrypted field with its active key.
+
+  The runner processes rows in primary-key order and commits one transaction
+  per batch. It does not lock rows while it decrypts and encrypts them. Instead,
+  each update includes `WHERE field = ^old_ciphertext`. PostgreSQL writes the
+  replacement only if the stored bytes still match the bytes that the runner
+  read.
+
+  This optimistic check is safe because the database stores the complete
+  ciphertext bytes. A concurrent application write changes those bytes and
+  makes the rotation update affect zero rows. The runner then leaves the
+  concurrent value intact. Run the rotation again before removing an old key
+  so that rows skipped during concurrent writes are checked again.
+
+  Query shapes beyond plain `where` clauses are rejected. Ordering, limits,
+  joins, explicit locks, and other structural expressions would change the
+  runner's keyset-pagination semantics.
+  """
+
+  import Ecto.Query
+
+  alias Encrypted.{
+    Context,
+    Crypto,
+    Envelope,
+    Error,
+    Key,
+    KeyRing,
+    Params,
+    TypeMetadata
+  }
+
+  @default_batch_size 100
+  @default_timeout 15_000
+  @allowed_options [:batch_size, :query, :timeout]
+
+  @doc """
+  Re-encrypts `field` in `schema` and returns the number of rows updated.
+
+  The field must use `Encrypted`, and the schema must have exactly one
+  primary key.
+
+  ## Options
+
+    * `:batch_size` — rows read per transaction; defaults to 100
+    * `:timeout` — transaction and query timeout; defaults to 15 seconds
+    * `:query` — a query containing only `where` clauses on `schema`
+
+  Rows already using the active key are left unchanged. A row changed by
+  another writer after selection is also left unchanged because its ciphertext
+  no longer matches the optimistic update predicate.
+  """
+  @spec run(module(), module(), atom(), keyword()) :: non_neg_integer()
+  def run(repo, schema, field, options \\ [])
+
+  def run(repo, schema, field, options)
+      when is_atom(repo) and is_atom(schema) and is_atom(field) and is_list(options) do
+    validate_options!(options)
+
+    params = field_params!(schema, field)
+    primary_key = primary_key!(schema)
+    query = options |> Keyword.get(:query, schema) |> Ecto.Queryable.to_query()
+    validate_query!(query, schema)
+
+    batch_size =
+      positive_integer!(Keyword.get(options, :batch_size, @default_batch_size), :batch_size)
+
+    timeout = positive_integer!(Keyword.get(options, :timeout, @default_timeout), :timeout)
+    crypto = resolve_crypto!(params)
+
+    state = %{
+      repo: repo,
+      schema: schema,
+      field: field,
+      primary_key: primary_key,
+      query: query,
+      batch_size: batch_size,
+      timeout: timeout,
+      prefix: query.prefix || query.from.prefix,
+      crypto: crypto
+    }
+
+    loop(state, nil, 0)
+  end
+
+  def run(_repo, _schema, _field, _options) do
+    raise ArgumentError,
+          "rotation requires repo, schema, and field atoms followed by a keyword list"
+  end
+
+  defp loop(state, cursor, total) do
+    repo = state.repo
+
+    transaction_result =
+      repo.transaction(
+        fn ->
+          records =
+            state
+            |> batch_query(cursor)
+            |> repo.all(timeout: state.timeout)
+
+          written = Enum.count(records, &rotate_record(state, &1))
+
+          next_cursor =
+            case List.last(records) do
+              nil -> nil
+              {primary_key, _ciphertext} -> primary_key
+            end
+
+          {length(records), written, next_cursor}
+        end,
+        timeout: state.timeout
+      )
+
+    case transaction_result do
+      {:ok, {0, _written, nil}} ->
+        total
+
+      {:ok, {_processed, written, next_cursor}} ->
+        loop(state, next_cursor, total + written)
+    end
+  end
+
+  defp batch_query(state, cursor) do
+    state.query
+    |> where([row], not is_nil(field(row, ^state.field)))
+    |> after_cursor(state.primary_key, cursor)
+    |> order_by([row], asc: field(row, ^state.primary_key))
+    |> limit(^state.batch_size)
+    |> select(
+      [row],
+      {
+        field(row, ^state.primary_key),
+        type(field(row, ^state.field), :binary)
+      }
+    )
+  end
+
+  defp after_cursor(query, _primary_key, nil), do: query
+
+  defp after_cursor(query, primary_key, cursor) do
+    where(query, [row], field(row, ^primary_key) > ^cursor)
+  end
+
+  defp rotate_record(state, {primary_key, old_ciphertext}) do
+    envelope = Envelope.decode!(old_ciphertext)
+
+    if envelope.key_id == state.crypto.active_key_id do
+      false
+    else
+      old_key = fetch_derived_key!(state.crypto.keys, envelope.key_id)
+      plaintext = Crypto.decrypt(envelope, old_key, state.crypto.aad)
+
+      new_ciphertext =
+        Crypto.encrypt(
+          plaintext,
+          state.crypto.active_key,
+          state.crypto.active_key_id,
+          :crypto.strong_rand_bytes(12),
+          state.crypto.aad
+        )
+
+      update_if_unchanged(state, primary_key, old_ciphertext, new_ciphertext)
+    end
+  end
+
+  defp update_if_unchanged(state, primary_key, old_ciphertext, new_ciphertext) do
+    update_query =
+      state.schema
+      |> where([row], field(row, ^state.primary_key) == ^primary_key)
+      |> where([row], type(field(row, ^state.field), :binary) == ^old_ciphertext)
+      |> update(
+        [row],
+        set: [{^state.field, type(^new_ciphertext, :binary)}]
+      )
+
+    options = [timeout: state.timeout] ++ if(state.prefix, do: [prefix: state.prefix], else: [])
+
+    case state.repo.update_all(update_query, [], options) do
+      {1, _} ->
+        true
+
+      {0, _} ->
+        false
+
+      {count, _} ->
+        raise Error,
+          reason: {:rotation_updated_multiple_rows, count},
+          message:
+            "encrypted-field rotation updated #{count} rows for one primary key; stop the run"
+    end
+  end
+
+  defp resolve_crypto!(%Params{} = params) do
+    context = Context.resolve!(params)
+    keys = KeyRing.keys!(params)
+    active_key_id = KeyRing.active_key_id!(params, keys)
+
+    derived_keys =
+      Map.new(keys, fn {key_id, source} ->
+        master_key = Key.resolve!(source)
+        {key_id, Key.derive!(master_key, elem(context, 0), elem(context, 1))}
+      end)
+
+    %{
+      keys: derived_keys,
+      active_key_id: active_key_id,
+      active_key: Map.fetch!(derived_keys, active_key_id),
+      aad: Context.aad(context)
+    }
+  end
+
+  defp fetch_derived_key!(keys, key_id) do
+    case Map.fetch(keys, key_id) do
+      {:ok, key} ->
+        key
+
+      :error ->
+        raise Error,
+          reason: {:unknown_key_id, key_id},
+          message:
+            "encrypted field envelope references key ID #{key_id}, but that key is not configured; " <>
+              "restore key ID #{key_id} before rotating this field"
+    end
+  end
+
+  defp field_params!(schema, field) do
+    unless Code.ensure_loaded?(schema) and function_exported?(schema, :__schema__, 2) do
+      raise ArgumentError, "#{inspect(schema)} is not an Ecto schema"
+    end
+
+    field_type = schema.__schema__(:type, field)
+
+    case TypeMetadata.params(field_type) do
+      {:ok, params} ->
+        params
+
+      :error when is_nil(field_type) ->
+        raise ArgumentError, "#{inspect(field)} is not a field in #{inspect(schema)}"
+
+      :error ->
+        raise ArgumentError,
+              "#{inspect(schema)}.#{field} does not use Encrypted"
+    end
+  end
+
+  defp primary_key!(schema) do
+    case schema.__schema__(:primary_key) do
+      [primary_key] ->
+        primary_key
+
+      primary_keys ->
+        raise ArgumentError,
+              "#{inspect(schema)} must have exactly one primary key for rotation, " <>
+                "got: #{inspect(primary_keys)}"
+    end
+  end
+
+  defp positive_integer!(value, _name) when is_integer(value) and value > 0, do: value
+
+  defp positive_integer!(value, name) do
+    raise ArgumentError, "#{name} must be a positive integer, got: #{inspect(value)}"
+  end
+
+  defp validate_options!(options) do
+    unless Keyword.keyword?(options) do
+      raise ArgumentError, "rotation options must be a keyword list"
+    end
+
+    case Keyword.keys(options) -- @allowed_options do
+      [] -> :ok
+      unknown -> raise ArgumentError, "unknown rotation options: #{inspect(unknown)}"
+    end
+  end
+
+  defp validate_query!(%Ecto.Query{from: %{source: {_source, schema}}} = query, schema) do
+    unsupported =
+      [
+        joins: query.joins,
+        group_by: query.group_bys,
+        having: query.havings,
+        distinct: query.distinct,
+        select: query.select,
+        order_by: query.order_bys,
+        limit: query.limit,
+        offset: query.offset,
+        lock: query.lock,
+        preload: query.preloads,
+        associations: query.assocs,
+        combinations: query.combinations,
+        windows: query.windows,
+        updates: query.updates,
+        ctes: query.with_ctes,
+        hints: query.from.hints
+      ]
+      |> Enum.reject(fn {_name, expression} -> expression in [nil, [], %{}] end)
+      |> Keyword.keys()
+
+    if unsupported != [] do
+      raise ArgumentError,
+            "rotation :query may only contain where clauses; unsupported expressions: " <>
+              inspect(unsupported)
+    end
+  end
+
+  defp validate_query!(%Ecto.Query{}, schema) do
+    raise ArgumentError, "rotation :query must select from #{inspect(schema)}"
+  end
+end
