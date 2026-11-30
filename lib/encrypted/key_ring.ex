@@ -115,7 +115,7 @@ defmodule Encrypted.KeyRing do
   defp validate_key_source!(key_id, source) do
     unless Key.valid_source_shape?(source) do
       raise ArgumentError,
-            "encrypted field key source for key ID #{key_id} must be :default, a binary key, " <>
+            "encrypted field key source for key ID #{key_id} must be a binary key, " <>
               "{:system, name}, a zero-arity function, or an MFA tuple"
     end
   end

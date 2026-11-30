@@ -13,8 +13,9 @@ This project follows [Semantic Versioning](https://semver.org/).
 - Add runtime key rings, per-field HKDF-SHA-384 key derivation, and active-key
   rotation.
 - Add optimistic, batched, keyset-paginated PostgreSQL rotation in
-  `Encrypted.Rotate`, running cryptography outside batch write transactions
-  and preserving schema-prefix overrides.
+  `Encrypted.Rotate` returning `%Encrypted.Rotate.Result{}`, with optional
+  `:sleep` pacing, `:on_batch` progress callbacks, schema-prefix preservation,
+  and cryptography outside batch write transactions.
 - Require every encrypted field to declare an explicit `:redact` decision and
   reject unsupported embedded schemas, composite types, non-nil `:default`
   values, `primary_key: true`, and `virtual: true` at schema compile time.

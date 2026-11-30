@@ -80,7 +80,7 @@ defmodule EctoEncrypted.MixProject do
       source_url: @source_url,
       extras: ["README.md", "FORMAT.md", "DECISIONS.md", "CHANGELOG.md", "LICENSE"],
       groups_for_modules: [
-        Operations: [Encrypted.Rotate]
+        Operations: [Encrypted.Rotate, Encrypted.Rotate.Result]
       ]
     ]
   end

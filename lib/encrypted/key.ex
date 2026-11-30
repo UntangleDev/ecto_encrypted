@@ -9,8 +9,7 @@ defmodule Encrypted.Key do
   @key_domain "ecto_encrypted/field-key/v1"
 
   @type source ::
-          :default
-          | binary()
+          binary()
           | {:system, binary()}
           | {module(), atom(), list()}
           | (-> binary())
@@ -33,7 +32,6 @@ defmodule Encrypted.Key do
   end
 
   @spec valid_source_shape?(term()) :: boolean()
-  def valid_source_shape?(:default), do: true
   def valid_source_shape?(key) when is_binary(key), do: true
 
   def valid_source_shape?({:system, variable}) when is_binary(variable) and variable != "",
@@ -47,25 +45,6 @@ defmodule Encrypted.Key do
   def valid_source_shape?(_source), do: false
 
   @spec resolve!(source()) :: binary()
-  def resolve!(:default) do
-    case Application.fetch_env(:ecto_encrypted, :master_key) do
-      {:ok, :default} ->
-        raise Error,
-          reason: :invalid_key_source,
-          message:
-            "config :ecto_encrypted, :master_key cannot be :default; " <>
-              "configure a key, {:system, name}, a zero-arity function, or an MFA tuple"
-
-      {:ok, source} ->
-        resolve!(source)
-
-      :error ->
-        raise Error,
-          reason: :invalid_key_source,
-          message: "missing master key; set config :ecto_encrypted, :master_key at runtime"
-    end
-  end
-
   def resolve!({:system, variable}) when is_binary(variable) and variable != "" do
     case System.fetch_env(variable) do
       {:ok, key} ->

@@ -39,8 +39,7 @@ defmodule Encrypted do
   alias Encrypted.{Key, KeyRing, Params, Runtime, SchemaCheck}
 
   @type key_source ::
-          :default
-          | binary()
+          binary()
           | {:system, binary()}
           | {module(), atom(), list()}
           | (-> binary())

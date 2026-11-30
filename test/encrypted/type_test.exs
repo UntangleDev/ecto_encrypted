@@ -376,6 +376,10 @@ defmodule Encrypted.TypeTest do
     end
 
     assert_raise ArgumentError, ~r/key source for key ID 1/, fn ->
+      Encrypted.init(base ++ [keys: %{1 => :default}, active_key_id: 1])
+    end
+
+    assert_raise ArgumentError, ~r/key source for key ID 1/, fn ->
       Encrypted.init(base ++ [keys: %{1 => {:env, "MY_KEY"}}, active_key_id: 1])
     end
 

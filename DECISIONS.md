@@ -18,7 +18,8 @@ decryption and encryption without weakening stale-write defence.
 
 A skipped concurrent write may still use an old key if an old application
 instance remains active. Operators must deploy the new active key to every
-writer and run rotation again until it returns zero before removing an old key.
+writer and run rotation again until `updated == 0` and `skipped == 0` before
+removing an old key.
 
 ## Physical storage names define the default context
 

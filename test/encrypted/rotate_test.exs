@@ -18,6 +18,8 @@ defmodule Encrypted.RotateTest do
     TestRepo
   }
 
+  alias Encrypted.Rotate.Result
+
   @moduletag :integration
 
   setup_all do
@@ -90,8 +92,11 @@ defmodule Encrypted.RotateTest do
     assert Enum.map(TestRepo.all(TestRecordV2), & &1.secret) |> Enum.sort() ==
              Enum.map(records, & &1.secret) |> Enum.sort()
 
-    assert Rotate.run(TestRepo, TestRecordV2, :secret, batch_size: 2) == 5
-    assert Rotate.run(TestRepo, TestRecordV2, :secret, batch_size: 2) == 0
+    assert Rotate.run(TestRepo, TestRecordV2, :secret, batch_size: 2) ==
+             %Result{updated: 5, skipped: 0, already_active: 0}
+
+    assert Rotate.run(TestRepo, TestRecordV2, :secret, batch_size: 2) ==
+             %Result{updated: 0, skipped: 0, already_active: 5}
 
     assert Enum.map(TestRepo.all(TestRecordV2Only), & &1.secret) |> Enum.sort() ==
              Enum.map(records, & &1.secret) |> Enum.sort()
@@ -111,7 +116,8 @@ defmodule Encrypted.RotateTest do
 
     query = from(record in TestRecordV2, where: record.category == "selected")
 
-    assert Rotate.run(TestRepo, TestRecordV2, :secret, query: query) == 1
+    assert Rotate.run(TestRepo, TestRecordV2, :secret, query: query) ==
+             %Result{updated: 1, skipped: 0, already_active: 0}
 
     assert key_id(first.id) == 2
     assert key_id(second.id) == 1
@@ -140,8 +146,11 @@ defmodule Encrypted.RotateTest do
     empty = TestRepo.insert!(%TestRecordV1{secret: nil, category: "b"})
     last = TestRepo.insert!(%TestRecordV1{secret: "last", category: "c"})
 
-    assert Rotate.run(TestRepo, TestRecordV2, :secret, batch_size: 1) == 2
-    assert Rotate.run(TestRepo, TestRecordV2, :secret, batch_size: 1) == 0
+    assert Rotate.run(TestRepo, TestRecordV2, :secret, batch_size: 1) ==
+             %Result{updated: 2, skipped: 0, already_active: 0}
+
+    assert Rotate.run(TestRepo, TestRecordV2, :secret, batch_size: 1) ==
+             %Result{updated: 0, skipped: 0, already_active: 2}
 
     assert key_id(first.id) == 2
     assert TestRepo.get!(TestRecordV2, empty.id).secret == nil
@@ -179,8 +188,11 @@ defmodule Encrypted.RotateTest do
 
     override_query = from(record in PrefixedRecordV2, prefix: "ecto_encrypted_tenant_b")
 
-    assert Rotate.run(TestRepo, PrefixedRecordV2, :secret, query: override_query) == 1
-    assert Rotate.run(TestRepo, PrefixedRecordV2, :secret, query: override_query) == 0
+    assert Rotate.run(TestRepo, PrefixedRecordV2, :secret, query: override_query) ==
+             %Result{updated: 1, skipped: 0, already_active: 0}
+
+    assert Rotate.run(TestRepo, PrefixedRecordV2, :secret, query: override_query) ==
+             %Result{updated: 0, skipped: 0, already_active: 1}
 
     assert key_id_in_schema("ecto_encrypted_tenant_a", tenant_a.id) == 1
     assert key_id_in_schema("ecto_encrypted_tenant_b", tenant_b.id) == 2

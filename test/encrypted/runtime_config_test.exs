@@ -1,32 +1,18 @@
 defmodule Encrypted.RuntimeConfigTest do
   use ExUnit.Case, async: false
 
-  alias Encrypted.{DefaultConfigRecord, Error, Key, KeyRing, Params, TestKeys}
+  alias Encrypted.{DefaultConfigRecord, Error, KeyRing, Params, TestKeys}
 
   setup do
     original_keys = Application.fetch_env(:ecto_encrypted, :keys)
     original_active_key_id = Application.fetch_env(:ecto_encrypted, :active_key_id)
-    original_master_key = Application.fetch_env(:ecto_encrypted, :master_key)
 
     on_exit(fn ->
       restore_env(:keys, original_keys)
       restore_env(:active_key_id, original_active_key_id)
-      restore_env(:master_key, original_master_key)
     end)
 
     :ok
-  end
-
-  test "master_key: :default raises invalid_key_source instead of looping forever" do
-    Application.put_env(:ecto_encrypted, :master_key, :default)
-
-    error =
-      assert_raise Error, fn ->
-        Key.resolve!(:default)
-      end
-
-    assert error.reason == :invalid_key_source
-    assert error.message =~ "cannot be :default"
   end
 
   test "missing and invalid runtime key rings raise Encrypted.Error without echoing contents" do

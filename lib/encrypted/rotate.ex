@@ -33,27 +33,35 @@ defmodule Encrypted.Rotate do
     TypeMetadata
   }
 
+  alias Encrypted.Rotate.Result
+
   @default_batch_size 100
+  @default_sleep 0
   @default_timeout 15_000
-  @allowed_options [:batch_size, :query, :timeout]
+  @allowed_options [:batch_size, :on_batch, :query, :sleep, :timeout]
 
   @doc """
-  Re-encrypts `field` in `schema` and returns the number of rows updated.
+  Re-encrypts `field` in `schema` and returns an `Encrypted.Rotate.Result`.
 
   The field must use `Encrypted`, and the schema must have exactly one
   primary key.
 
   ## Options
 
-    * `:batch_size` — rows read per transaction; defaults to 100
-    * `:timeout` — transaction and query timeout; defaults to 15 seconds
+    * `:batch_size` — rows read per batch; defaults to 100
+    * `:timeout` — transaction and query timeout in milliseconds; defaults to 15 seconds
     * `:query` — a query containing only `where` clauses on `schema`
+    * `:sleep` — non-negative integer milliseconds to wait between batches; defaults to 0
+    * `:on_batch` — optional 1-arity function called after each non-empty batch with
+      that batch's `Encrypted.Rotate.Result`
 
-  Rows already using the active key are left unchanged. A row changed by
-  another writer after selection is also left unchanged because its ciphertext
-  no longer matches the optimistic update predicate.
+  Rows already using the active key are counted in `already_active` and left
+  unchanged. A row changed by another writer after selection is counted in
+  `skipped` and left unchanged because its ciphertext no longer matches the
+  optimistic update predicate. Confirm that both `updated == 0` and
+  `skipped == 0` on a verification scan before removing an old key.
   """
-  @spec run(module(), module(), atom(), keyword()) :: non_neg_integer()
+  @spec run(module(), module(), atom(), keyword()) :: Result.t()
   def run(repo, schema, field, options \\ [])
 
   def run(repo, schema, field, options)
@@ -69,6 +77,8 @@ defmodule Encrypted.Rotate do
       positive_integer!(Keyword.get(options, :batch_size, @default_batch_size), :batch_size)
 
     timeout = positive_integer!(Keyword.get(options, :timeout, @default_timeout), :timeout)
+    sleep = non_neg_integer!(Keyword.get(options, :sleep, @default_sleep), :sleep)
+    on_batch = validate_on_batch!(Keyword.get(options, :on_batch))
     crypto = resolve_crypto!(params)
 
     state = %{
@@ -79,12 +89,15 @@ defmodule Encrypted.Rotate do
       query: query,
       batch_size: batch_size,
       timeout: timeout,
+      sleep: sleep,
+      on_batch: on_batch,
       from_prefix: query.from.prefix,
       query_prefix: query.prefix,
       crypto: crypto
     }
 
-    loop(state, nil, 0)
+    initial_result = %Result{updated: 0, skipped: 0, already_active: 0}
+    loop(state, nil, initial_result)
   end
 
   def run(_repo, _schema, _field, _options) do
@@ -103,14 +116,25 @@ defmodule Encrypted.Rotate do
         total
 
       _ ->
-        updates = prepare_updates(state, records)
-        written = apply_updates!(state, updates)
+        {updates, already_active} = prepare_batch(state, records)
+        updated = apply_updates!(state, updates)
+        skipped = length(updates) - updated
+
+        batch_result = %Result{
+          updated: updated,
+          skipped: skipped,
+          already_active: already_active
+        }
+
+        maybe_on_batch(state.on_batch, batch_result)
+        next_total = add_results(total, batch_result)
         {next_cursor, _ciphertext} = List.last(records)
 
         if length(records) < state.batch_size do
-          total + written
+          next_total
         else
-          loop(state, next_cursor, total + written)
+          maybe_sleep(state.sleep)
+          loop(state, next_cursor, next_total)
         end
     end
   end
@@ -138,14 +162,16 @@ defmodule Encrypted.Rotate do
 
   # Run envelope decoding, decryption, and encryption before opening the batch
   # write transaction so PostgreSQL does not hold row locks during cryptography.
-  defp prepare_updates(state, records) do
-    Enum.reduce(records, [], fn record, updates ->
-      case prepare_record(state, record) do
-        {:update, update} -> [update | updates]
-        :skip -> updates
-      end
-    end)
-    |> Enum.reverse()
+  defp prepare_batch(state, records) do
+    {updates, already_active} =
+      Enum.reduce(records, {[], 0}, fn record, {updates, already_active} ->
+        case prepare_record(state, record) do
+          {:update, update} -> {[update | updates], already_active}
+          :already_active -> {updates, already_active + 1}
+        end
+      end)
+
+    {Enum.reverse(updates), already_active}
   end
 
   defp prepare_record(state, {primary_key, old_ciphertext}) do
@@ -153,7 +179,7 @@ defmodule Encrypted.Rotate do
     envelope = Envelope.decode!(old_ciphertext, location)
 
     if envelope.key_id == state.crypto.active_key_id do
-      :skip
+      :already_active
     else
       old_key = fetch_derived_key!(state.crypto.keys, envelope.key_id, location)
       plaintext = Crypto.decrypt(envelope, old_key, state.crypto.aad, location)
@@ -307,6 +333,33 @@ defmodule Encrypted.Rotate do
 
   defp positive_integer!(value, name) do
     raise ArgumentError, "#{name} must be a positive integer, got: #{inspect(value)}"
+  end
+
+  defp non_neg_integer!(value, _name) when is_integer(value) and value >= 0, do: value
+
+  defp non_neg_integer!(value, name) do
+    raise ArgumentError, "#{name} must be a non-negative integer, got: #{inspect(value)}"
+  end
+
+  defp validate_on_batch!(nil), do: nil
+  defp validate_on_batch!(fun) when is_function(fun, 1), do: fun
+
+  defp validate_on_batch!(value) do
+    raise ArgumentError, "on_batch must be a 1-arity function, got: #{inspect(value)}"
+  end
+
+  defp maybe_on_batch(nil, _batch_result), do: :ok
+  defp maybe_on_batch(fun, batch_result), do: fun.(batch_result)
+
+  defp maybe_sleep(0), do: :ok
+  defp maybe_sleep(ms), do: Process.sleep(ms)
+
+  defp add_results(%Result{} = total, %Result{} = batch) do
+    %Result{
+      updated: total.updated + batch.updated,
+      skipped: total.skipped + batch.skipped,
+      already_active: total.already_active + batch.already_active
+    }
   end
 
   defp validate_options!(options) do

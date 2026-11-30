@@ -63,7 +63,6 @@ its ID.
 
 Each key source may be:
 
-- `:default`, which reads `config :ecto_encrypted, :master_key`;
 - 32 raw bytes or exactly 64 hexadecimal digits;
 - `{:system, "ENVIRONMENT_VARIABLE"}`;
 - a zero-arity function; or
@@ -281,27 +280,33 @@ Deploy in this order:
 4. Re-encrypt the field:
 
    ```elixir
-   Encrypted.Rotate.run(
-     MyApp.Repo,
-     MyApp.User,
-     :email,
-     batch_size: 100
-   )
+   result =
+     Encrypted.Rotate.run(
+       MyApp.Repo,
+       MyApp.User,
+       :email,
+       batch_size: 100
+     )
    ```
 
-5. Run the same command again. A return value of `0` confirms that the scan
-   found no row using an old key at that time.
+5. Run the same command again. Confirm that `result.updated == 0` and
+   `result.skipped == 0`. That result confirms that the scan found no row using
+   an old key at that time.
 6. Remove the old key only after every field and every deployment scope that
    used its ID has completed the second scan.
 
-The runner requires one primary key. It reads rows in primary-key order,
-decrypts and re-encrypts each batch outside a write transaction, and commits
-the batch updates in one transaction. Each update includes the primary key and
-the old ciphertext bytes in its `WHERE` clause. If another writer changes the
-field after the runner reads it, the bytes no longer match and the runner
-leaves the newer value intact. The next run examines that row again.
+`Encrypted.Rotate.run/4` returns an `%Encrypted.Rotate.Result{}` struct with
+`updated`, `skipped`, and `already_active` counts. The runner requires one
+primary key. It reads rows in primary-key order, decrypts and re-encrypts each
+batch outside a write transaction, and commits the batch updates in one
+transaction. Each update includes the primary key and the old ciphertext bytes
+in its `WHERE` clause. If another writer changes the field after the runner
+reads it, the bytes no longer match, the runner leaves the newer value intact,
+and `skipped` increases by one. The next run examines that row again.
 
-Scope a run with a query that contains only `where` clauses:
+Scope a run with a query that contains only `where` clauses, pause between
+batches with `:sleep` (milliseconds), or observe batch progress with
+`:on_batch`:
 
 ```elixir
 query = from(user in MyApp.User, where: user.tenant_id == ^tenant_id)
@@ -312,6 +317,8 @@ Encrypted.Rotate.run(
   :email,
   query: query,
   batch_size: 50,
+  sleep: 50,
+  on_batch: fn batch -> IO.inspect(batch, label: "rotated batch") end,
   timeout: 30_000
 )
 ```
@@ -334,7 +341,7 @@ turns tampering into `nil` and never skips a damaged row.
 | `{:unknown_version, version}` | The running code does not support the stored version. Deploy compatible code or restore a compatible value. |
 | `{:unknown_key_id, id}` | The key ring does not contain the envelope's ID or the configured active ID. Restore that key before loading, encrypting, or rotating the field. |
 | `:invalid_key` | A resolved key is not 32 raw bytes or 64 hexadecimal digits. Correct the runtime secret. |
-| `:invalid_key_source` | A configured key source is invalid, or `:master_key` is missing or set to `:default`. Configure a valid key source at runtime. |
+| `:invalid_key_source` | A configured key source is not a binary key, `{:system, name}`, zero-arity function, or MFA tuple. Configure a valid key source at runtime. |
 | `:missing_key_ring` | `config :ecto_encrypted, :keys` is not set. Configure the runtime key ring. |
 | `:invalid_key_ring` | `config :ecto_encrypted, :keys` is not a non-empty map of integer IDs `0..255`. Correct the runtime key ring. |
 | `:missing_active_key_id` | `config :ecto_encrypted, :active_key_id` is not set. Configure the active key ID before encrypting data. |
