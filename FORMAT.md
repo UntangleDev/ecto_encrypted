@@ -60,10 +60,12 @@ The cleartext header lets a reader choose a format and key. Including those two
 bytes in the associated data prevents an attacker from changing either choice
 without invalidating the authentication tag.
 
-The context does not include a primary key. A valid ciphertext can therefore
-move between rows in the same table and column. Including row identity would
-make inserts, primary-key changes, bulk loading, and rotation depend on data
-that `Ecto.ParameterizedType` does not receive.
+The context does not include a primary key or a PostgreSQL schema prefix. A
+valid ciphertext can therefore move between rows in the same table and column,
+or between identically named tables in different PostgreSQL schema prefixes.
+Including row identity or dynamic schema prefixes would make inserts,
+primary-key changes, bulk loading, and rotation depend on data that
+`Ecto.ParameterizedType` does not receive.
 
 ## Per-field key derivation
 

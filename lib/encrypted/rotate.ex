@@ -2,9 +2,10 @@ defmodule Encrypted.Rotate do
   @moduledoc """
   Re-encrypts one encrypted field with its active key.
 
-  The runner processes rows in primary-key order and commits one transaction
-  per batch. It does not lock rows while it decrypts and encrypts them. Instead,
-  each update includes `WHERE field = ^old_ciphertext`. PostgreSQL writes the
+  The runner reads rows in primary-key order, decrypts and re-encrypts each
+  batch outside a write transaction, and then commits the batch updates in one
+  transaction. It does not lock rows while it runs cryptography. Instead, each
+  update includes `WHERE field = ^old_ciphertext`. PostgreSQL writes the
   replacement only if the stored bytes still match the bytes that the runner
   read.
 
@@ -15,8 +16,8 @@ defmodule Encrypted.Rotate do
   so that rows skipped during concurrent writes are checked again.
 
   Query shapes beyond plain `where` clauses are rejected. Ordering, limits,
-  joins, explicit locks, and other structural expressions would change the
-  runner's keyset-pagination semantics.
+  joins, explicit locks, table-name overrides, and other structural expressions
+  would change the runner's keyset-pagination semantics or target table.
   """
 
   import Ecto.Query
@@ -78,7 +79,8 @@ defmodule Encrypted.Rotate do
       query: query,
       batch_size: batch_size,
       timeout: timeout,
-      prefix: query.prefix || query.from.prefix,
+      from_prefix: query.from.prefix,
+      query_prefix: query.prefix,
       crypto: crypto
     }
 
@@ -91,35 +93,25 @@ defmodule Encrypted.Rotate do
   end
 
   defp loop(state, cursor, total) do
-    repo = state.repo
+    records =
+      state
+      |> batch_query(cursor)
+      |> state.repo.all(timeout: state.timeout)
 
-    transaction_result =
-      repo.transaction(
-        fn ->
-          records =
-            state
-            |> batch_query(cursor)
-            |> repo.all(timeout: state.timeout)
-
-          written = Enum.count(records, &rotate_record(state, &1))
-
-          next_cursor =
-            case List.last(records) do
-              nil -> nil
-              {primary_key, _ciphertext} -> primary_key
-            end
-
-          {length(records), written, next_cursor}
-        end,
-        timeout: state.timeout
-      )
-
-    case transaction_result do
-      {:ok, {0, _written, nil}} ->
+    case records do
+      [] ->
         total
 
-      {:ok, {_processed, written, next_cursor}} ->
-        loop(state, next_cursor, total + written)
+      _ ->
+        updates = prepare_updates(state, records)
+        written = apply_updates!(state, updates)
+        {next_cursor, _ciphertext} = List.last(records)
+
+        if length(records) < state.batch_size do
+          total + written
+        else
+          loop(state, next_cursor, total + written)
+        end
     end
   end
 
@@ -144,14 +136,27 @@ defmodule Encrypted.Rotate do
     where(query, [row], field(row, ^primary_key) > ^cursor)
   end
 
-  defp rotate_record(state, {primary_key, old_ciphertext}) do
-    envelope = Envelope.decode!(old_ciphertext)
+  # Run envelope decoding, decryption, and encryption before opening the batch
+  # write transaction so PostgreSQL does not hold row locks during cryptography.
+  defp prepare_updates(state, records) do
+    Enum.reduce(records, [], fn record, updates ->
+      case prepare_record(state, record) do
+        {:update, update} -> [update | updates]
+        :skip -> updates
+      end
+    end)
+    |> Enum.reverse()
+  end
+
+  defp prepare_record(state, {primary_key, old_ciphertext}) do
+    location = record_location(state, primary_key)
+    envelope = Envelope.decode!(old_ciphertext, location)
 
     if envelope.key_id == state.crypto.active_key_id do
-      false
+      :skip
     else
-      old_key = fetch_derived_key!(state.crypto.keys, envelope.key_id)
-      plaintext = Crypto.decrypt(envelope, old_key, state.crypto.aad)
+      old_key = fetch_derived_key!(state.crypto.keys, envelope.key_id, location)
+      plaintext = Crypto.decrypt(envelope, old_key, state.crypto.aad, location)
 
       new_ciphertext =
         Crypto.encrypt(
@@ -162,13 +167,41 @@ defmodule Encrypted.Rotate do
           state.crypto.aad
         )
 
-      update_if_unchanged(state, primary_key, old_ciphertext, new_ciphertext)
+      {:update, {primary_key, old_ciphertext, new_ciphertext}}
+    end
+  end
+
+  defp apply_updates!(_state, []), do: 0
+
+  defp apply_updates!(state, updates) do
+    transaction_result =
+      state.repo.transaction(
+        fn ->
+          Enum.count(updates, fn {primary_key, old_ciphertext, new_ciphertext} ->
+            update_if_unchanged(state, primary_key, old_ciphertext, new_ciphertext)
+          end)
+        end,
+        timeout: state.timeout
+      )
+
+    case transaction_result do
+      {:ok, written} ->
+        written
+
+      {:error, _reason} ->
+        raise Error,
+          reason: :rotation_transaction_failed,
+          message:
+            "encrypted-field rotation transaction rolled back for #{state.crypto.location}; " <>
+              "verify database availability and rerun rotation"
     end
   end
 
   defp update_if_unchanged(state, primary_key, old_ciphertext, new_ciphertext) do
     update_query =
       state.schema
+      |> Ecto.Queryable.to_query()
+      |> put_prefixes(state.from_prefix, state.query_prefix)
       |> where([row], field(row, ^state.primary_key) == ^primary_key)
       |> where([row], type(field(row, ^state.field), :binary) == ^old_ciphertext)
       |> update(
@@ -176,9 +209,7 @@ defmodule Encrypted.Rotate do
         set: [{^state.field, type(^new_ciphertext, :binary)}]
       )
 
-    options = [timeout: state.timeout] ++ if(state.prefix, do: [prefix: state.prefix], else: [])
-
-    case state.repo.update_all(update_query, [], options) do
+    case state.repo.update_all(update_query, [], timeout: state.timeout) do
       {1, _} ->
         true
 
@@ -189,30 +220,40 @@ defmodule Encrypted.Rotate do
         raise Error,
           reason: {:rotation_updated_multiple_rows, count},
           message:
-            "encrypted-field rotation updated #{count} rows for one primary key; stop the run"
+            "encrypted-field rotation updated #{count} rows for #{record_location(state, primary_key)}; " <>
+              "stop the run and verify the primary key constraint"
     end
+  end
+
+  # Copy both from.prefix and query.prefix from the validated batch query so
+  # updates always target the same schema prefix as reads, even when the query
+  # overrides @schema_prefix.
+  defp put_prefixes(%Ecto.Query{from: from} = query, from_prefix, query_prefix) do
+    %{query | prefix: query_prefix, from: %{from | prefix: from_prefix}}
   end
 
   defp resolve_crypto!(%Params{} = params) do
     context = Context.resolve!(params)
-    keys = KeyRing.keys!(params)
+    location = Context.format_location(context)
+    keys = KeyRing.all_keys!(params)
     active_key_id = KeyRing.active_key_id!(params, keys)
 
     derived_keys =
       Map.new(keys, fn {key_id, source} ->
         master_key = Key.resolve!(source)
-        {key_id, Key.derive!(master_key, elem(context, 0), elem(context, 1))}
+        {key_id, Key.derive_normalized!(master_key, context)}
       end)
 
     %{
       keys: derived_keys,
       active_key_id: active_key_id,
       active_key: Map.fetch!(derived_keys, active_key_id),
-      aad: Context.aad(context)
+      aad: Context.aad(context),
+      location: location
     }
   end
 
-  defp fetch_derived_key!(keys, key_id) do
+  defp fetch_derived_key!(keys, key_id, location) do
     case Map.fetch(keys, key_id) do
       {:ok, key} ->
         key
@@ -221,9 +262,13 @@ defmodule Encrypted.Rotate do
         raise Error,
           reason: {:unknown_key_id, key_id},
           message:
-            "encrypted field envelope references key ID #{key_id}, but that key is not configured; " <>
-              "restore key ID #{key_id} before rotating this field"
+            "encrypted field envelope for #{location} references key ID #{key_id}, " <>
+              "but that key is not configured; restore key ID #{key_id} before rotating this field"
     end
+  end
+
+  defp record_location(state, primary_key) do
+    "#{state.crypto.location} (#{state.primary_key}=#{inspect(primary_key)})"
   end
 
   defp field_params!(schema, field) do
@@ -275,7 +320,15 @@ defmodule Encrypted.Rotate do
     end
   end
 
-  defp validate_query!(%Ecto.Query{from: %{source: {_source, schema}}} = query, schema) do
+  defp validate_query!(%Ecto.Query{from: %{source: {source, schema}}} = query, schema) do
+    expected_source = schema.__schema__(:source)
+
+    if source != expected_source do
+      raise ArgumentError,
+            "rotation :query must select from #{inspect(schema)} table #{inspect(expected_source)}, " <>
+              "got: #{inspect(source)}"
+    end
+
     unsupported =
       [
         joins: query.joins,

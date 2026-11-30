@@ -5,7 +5,9 @@ defmodule Encrypted.TypeTest do
 
   alias Encrypted.{
     ContextPreservingRecord,
+    CustomSourceRecord,
     DefaultConfigRecord,
+    EmbeddedTestRecord,
     Error,
     ExplicitlyUnredactedRecord,
     OtherColumnRecord,
@@ -129,6 +131,55 @@ defmodule Encrypted.TypeTest do
     assert Ecto.Type.load(renamed_type, ciphertext) == {:ok, "survives rename"}
   end
 
+  test "a custom storage source binds ciphertext to the physical column name" do
+    source_type = field_type(TestRecordV1, :secret)
+    aliased_type = field_type(CustomSourceRecord, :email)
+
+    assert {:ok, ciphertext} = Ecto.Type.dump(source_type, "bound by storage column")
+    assert Ecto.Type.load(aliased_type, ciphertext) == {:ok, "bound by storage column"}
+  end
+
+  test "load errors include table and column context without exposing secrets" do
+    type = field_type(TestRecordV1, :secret)
+    other_type = field_type(OtherTableRecord, :secret)
+    assert {:ok, ciphertext} = Ecto.Type.dump(type, "sensitive plaintext")
+
+    auth_error =
+      assert_raise Error, fn ->
+        Ecto.Type.load(other_type, ciphertext)
+      end
+
+    assert auth_error.reason == :authentication_failed
+    assert auth_error.message =~ "other_encrypted_records.secret"
+    refute auth_error.message =~ "sensitive plaintext"
+
+    malformed_error =
+      assert_raise Error, fn ->
+        Ecto.Type.load(type, <<1, 1, 2, 3>>)
+      end
+
+    assert malformed_error.reason == :malformed_envelope
+    assert malformed_error.message =~ "ecto_encrypted_records.secret"
+
+    version_error =
+      assert_raise Error, fn ->
+        Ecto.Type.load(type, <<9, 1, 2, 3>>)
+      end
+
+    assert version_error.reason == {:unknown_version, 9}
+    assert version_error.message =~ "ecto_encrypted_records.secret"
+
+    <<version, _id, rest::binary>> = ciphertext
+
+    unknown_key_error =
+      assert_raise Error, fn ->
+        Ecto.Type.load(type, <<version, 42, rest::binary>>)
+      end
+
+    assert unknown_key_error.reason == {:unknown_key_id, 42}
+    assert unknown_key_error.message =~ "ecto_encrypted_records.secret"
+  end
+
   test "default field options resolve the application key ring at runtime" do
     type = field_type(DefaultConfigRecord, :secret)
 
@@ -193,6 +244,106 @@ defmodule Encrypted.TypeTest do
     end
   end
 
+  test "rejects non-nil default values while compiling the schema and allows default: nil" do
+    module = Module.concat(__MODULE__, "NonNilDefault#{System.unique_integer([:positive])}")
+
+    source = """
+    defmodule #{inspect(module)} do
+      use Ecto.Schema
+
+      schema "non_nil_default_records" do
+        field :secret, Encrypted,
+          keys: %{1 => String.duplicate("00", 32)},
+          active_key_id: 1,
+          default: "",
+          redact: true
+      end
+    end
+    """
+
+    assert_raise ArgumentError, ~r/does not support a non-nil :default/, fn ->
+      Code.compile_string(source)
+    end
+
+    nil_module = Module.concat(__MODULE__, "NilDefault#{System.unique_integer([:positive])}")
+
+    nil_source = """
+    defmodule #{inspect(nil_module)} do
+      use Ecto.Schema
+
+      @derive_inspect_for_redacted_fields false
+      schema "nil_default_records" do
+        field :secret, Encrypted,
+          keys: %{1 => String.duplicate("00", 32)},
+          active_key_id: 1,
+          default: nil,
+          redact: true
+      end
+    end
+    """
+
+    assert [{^nil_module, _bytecode}] = Code.compile_string(nil_source)
+  end
+
+  test "rejects primary_key: true, virtual: true, and composite types while compiling the schema" do
+    pk_module = Module.concat(__MODULE__, "PrimaryKey#{System.unique_integer([:positive])}")
+
+    pk_source = """
+    defmodule #{inspect(pk_module)} do
+      use Ecto.Schema
+
+      @primary_key false
+      schema "pk_encrypted_records" do
+        field :id, Encrypted, primary_key: true, redact: true
+      end
+    end
+    """
+
+    assert_raise ArgumentError, ~r/does not support primary_key: true/, fn ->
+      Code.compile_string(pk_source)
+    end
+
+    virtual_module = Module.concat(__MODULE__, "Virtual#{System.unique_integer([:positive])}")
+
+    virtual_source = """
+    defmodule #{inspect(virtual_module)} do
+      use Ecto.Schema
+
+      schema "virtual_encrypted_records" do
+        field :secret, Encrypted, virtual: true, redact: true
+      end
+    end
+    """
+
+    assert_raise ArgumentError, ~r/does not support virtual: true/, fn ->
+      Code.compile_string(virtual_source)
+    end
+
+    for {suffix, type_expr} <- [
+          {"Array", "{:array, Encrypted}"},
+          {"Map", "{:map, Encrypted}"},
+          {"Nested", "{:array, {:map, Encrypted}}"}
+        ] do
+      composite_module =
+        Module.concat(__MODULE__, "Composite#{suffix}#{System.unique_integer([:positive])}")
+
+      composite_source = """
+      defmodule #{inspect(composite_module)} do
+        use Ecto.Schema
+
+        @derive_inspect_for_redacted_fields false
+        schema "composite_encrypted_records" do
+          field :secret, #{type_expr}, redact: true
+        end
+      end
+      """
+
+      assert_raise ArgumentError, ~r/does not support composite field types/, fn ->
+        Code.compile_string(composite_source)
+      end
+    end
+  end
+
   test "init rejects unknown and inconsistent options" do
     base = [schema: TestRecordV2, field: :secret, redact: true]
 
@@ -208,12 +359,48 @@ defmodule Encrypted.TypeTest do
       Encrypted.init(base ++ [keys: %{1 => "unused"}, active_key_id: 2])
     end
 
+    assert_raise ArgumentError, ~r/declares :keys without :active_key_id/, fn ->
+      Encrypted.init(base ++ [keys: %{1 => "unused"}])
+    end
+
+    assert_raise ArgumentError, ~r/declares :active_key_id without :keys/, fn ->
+      Encrypted.init(base ++ [active_key_id: 1])
+    end
+
+    assert_raise ArgumentError, ~r/keys must be a non-empty map/, fn ->
+      Encrypted.init(base ++ [keys: :default, active_key_id: :default])
+    end
+
+    assert_raise ArgumentError, ~r/key ID must be an integer from 0 through 255/, fn ->
+      Encrypted.init(base ++ [keys: %{1 => "unused"}, active_key_id: :default])
+    end
+
+    assert_raise ArgumentError, ~r/key source for key ID 1/, fn ->
+      Encrypted.init(base ++ [keys: %{1 => {:env, "MY_KEY"}}, active_key_id: 1])
+    end
+
+    assert_raise ArgumentError, ~r/key source for key ID 1/, fn ->
+      Encrypted.init(base ++ [keys: %{1 => {:system, ""}}, active_key_id: 1])
+    end
+
     assert_raise ArgumentError, ~r/key_context must be a \{table, field\} tuple/, fn ->
       Encrypted.init(base ++ [key_context: "users.secret"])
     end
 
+    assert_raise ArgumentError, ~r/key_context table cannot be empty/, fn ->
+      Encrypted.init(base ++ [key_context: {"", "secret"}])
+    end
+
+    assert_raise ArgumentError, ~r/key_context field must implement String\.Chars/, fn ->
+      Encrypted.init(base ++ [key_context: {"users", %{}}])
+    end
+
     assert_raise ArgumentError, ~r/redact must be true or false/, fn ->
       Encrypted.init(Keyword.put(base, :redact, :sometimes))
+    end
+
+    assert_raise ArgumentError, ~r/does not support fields in embedded schemas/, fn ->
+      Encrypted.init(schema: EmbeddedTestRecord, field: :name, redact: true)
     end
   end
 

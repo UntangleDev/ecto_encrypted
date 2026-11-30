@@ -35,8 +35,8 @@ defmodule Encrypted.Crypto do
     })
   end
 
-  @spec decrypt(Envelope.t(), binary(), binary()) :: binary()
-  def decrypt(%Envelope{} = envelope, key, aad) when is_binary(aad) do
+  @spec decrypt(Envelope.t(), binary(), binary(), binary() | nil) :: binary()
+  def decrypt(%Envelope{} = envelope, key, aad, location \\ nil) when is_binary(aad) do
     key = Key.raw!(key, "field key")
     authenticated_data = authenticated_data(envelope.version, envelope.key_id, aad)
 
@@ -56,7 +56,8 @@ defmodule Encrypted.Crypto do
         raise Error,
           reason: :authentication_failed,
           message:
-            "encrypted field authentication failed; restore the original ciphertext and verify the key context and key material"
+            "encrypted field authentication failed#{location_suffix(location)}; " <>
+              "restore the original ciphertext and verify the key context and key material"
     end
   end
 
@@ -67,4 +68,7 @@ defmodule Encrypted.Crypto do
   defp authenticated_data(version, key_id, context_aad) do
     IO.iodata_to_binary([<<version, key_id>>, context_aad])
   end
+
+  defp location_suffix(nil), do: ""
+  defp location_suffix(location), do: " for #{location}"
 end

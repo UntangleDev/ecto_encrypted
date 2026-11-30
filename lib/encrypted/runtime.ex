@@ -7,15 +7,16 @@ defmodule Encrypted.Runtime do
 
   @spec encrypt!(binary(), Params.t()) :: binary()
   def encrypt!(plaintext, %Params{} = params) when is_binary(plaintext) do
+    context = Context.resolve!(params)
+    location = Context.format_location(context)
     keys = KeyRing.keys!(params)
     key_id = KeyRing.active_key_id!(params, keys)
-    context = Context.resolve!(params)
 
     field_key =
       keys
-      |> KeyRing.fetch!(key_id)
+      |> KeyRing.fetch!(key_id, location)
       |> Key.resolve!()
-      |> then(&Key.derive!(&1, elem(context, 0), elem(context, 1)))
+      |> Key.derive_normalized!(context)
 
     Crypto.encrypt(
       plaintext,
@@ -28,16 +29,17 @@ defmodule Encrypted.Runtime do
 
   @spec decrypt!(binary(), Params.t()) :: binary()
   def decrypt!(ciphertext, %Params{} = params) when is_binary(ciphertext) do
-    envelope = Envelope.decode!(ciphertext)
-    keys = KeyRing.keys!(params)
     context = Context.resolve!(params)
+    location = Context.format_location(context)
+    envelope = Envelope.decode!(ciphertext, location)
+    keys = KeyRing.keys!(params)
 
     field_key =
       keys
-      |> KeyRing.fetch!(envelope.key_id)
+      |> KeyRing.fetch!(envelope.key_id, location)
       |> Key.resolve!()
-      |> then(&Key.derive!(&1, elem(context, 0), elem(context, 1)))
+      |> Key.derive_normalized!(context)
 
-    Crypto.decrypt(envelope, field_key, Context.aad(context))
+    Crypto.decrypt(envelope, field_key, Context.aad(context), location)
   end
 end

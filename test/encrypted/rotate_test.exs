@@ -6,8 +6,11 @@ defmodule Encrypted.RotateTest do
   alias Ecto.Adapters.SQL
 
   alias Encrypted.{
+    Error,
     NoPrimaryKeyRecord,
     PlainRecord,
+    PrefixedRecordV1,
+    PrefixedRecordV2,
     Rotate,
     TestRecordV1,
     TestRecordV2,
@@ -132,6 +135,82 @@ defmodule Encrypted.RotateTest do
     end)
   end
 
+  test "leaves nil rows untouched across multiple batches" do
+    first = TestRepo.insert!(%TestRecordV1{secret: "first", category: "a"})
+    empty = TestRepo.insert!(%TestRecordV1{secret: nil, category: "b"})
+    last = TestRepo.insert!(%TestRecordV1{secret: "last", category: "c"})
+
+    assert Rotate.run(TestRepo, TestRecordV2, :secret, batch_size: 1) == 2
+    assert Rotate.run(TestRepo, TestRecordV2, :secret, batch_size: 1) == 0
+
+    assert key_id(first.id) == 2
+    assert TestRepo.get!(TestRecordV2, empty.id).secret == nil
+    assert key_id(last.id) == 2
+  end
+
+  test "rotates the overridden PostgreSQL schema prefix instead of @schema_prefix" do
+    for schema_name <- ["ecto_encrypted_tenant_a", "ecto_encrypted_tenant_b"] do
+      SQL.query!(TestRepo, "CREATE SCHEMA IF NOT EXISTS #{schema_name}")
+
+      SQL.query!(
+        TestRepo,
+        """
+        CREATE TABLE IF NOT EXISTS #{schema_name}.ecto_encrypted_records (
+          id bigserial PRIMARY KEY,
+          secret bytea,
+          category text
+        )
+        """
+      )
+    end
+
+    on_exit(fn ->
+      SQL.query!(TestRepo, "DROP SCHEMA IF EXISTS ecto_encrypted_tenant_a CASCADE")
+      SQL.query!(TestRepo, "DROP SCHEMA IF EXISTS ecto_encrypted_tenant_b CASCADE")
+    end)
+
+    tenant_a = TestRepo.insert!(%PrefixedRecordV1{secret: "tenant a secret"})
+
+    tenant_b =
+      TestRepo.insert!(
+        %PrefixedRecordV1{secret: "tenant b secret"},
+        prefix: "ecto_encrypted_tenant_b"
+      )
+
+    override_query = from(record in PrefixedRecordV2, prefix: "ecto_encrypted_tenant_b")
+
+    assert Rotate.run(TestRepo, PrefixedRecordV2, :secret, query: override_query) == 1
+    assert Rotate.run(TestRepo, PrefixedRecordV2, :secret, query: override_query) == 0
+
+    assert key_id_in_schema("ecto_encrypted_tenant_a", tenant_a.id) == 1
+    assert key_id_in_schema("ecto_encrypted_tenant_b", tenant_b.id) == 2
+
+    assert TestRepo.one!(
+             from(record in PrefixedRecordV2,
+               prefix: "ecto_encrypted_tenant_b",
+               where: record.id == ^tenant_b.id
+             )
+           ).secret == "tenant b secret"
+  end
+
+  test "raises an actionable error with table, column, and primary key when a row is damaged" do
+    record = TestRepo.insert!(%TestRecordV1{secret: "valid before corruption"})
+
+    SQL.query!(
+      TestRepo,
+      "UPDATE ecto_encrypted_records SET secret = $1 WHERE id = $2",
+      [<<1, 1, 0::96, 0::128, "tampered">>, record.id]
+    )
+
+    error =
+      assert_raise Error, fn ->
+        Rotate.run(TestRepo, TestRecordV2, :secret)
+      end
+
+    assert error.reason == :authentication_failed
+    assert error.message =~ "ecto_encrypted_records.secret (id=#{record.id})"
+  end
+
   test "validates the schema, field, primary key, and options" do
     assert_raise ArgumentError, ~r/must have exactly one primary key/, fn ->
       Rotate.run(TestRepo, NoPrimaryKeyRecord, :secret)
@@ -159,6 +238,17 @@ defmodule Encrypted.RotateTest do
       SQL.query!(
         TestRepo,
         "SELECT get_byte(secret, 1) FROM ecto_encrypted_records WHERE id = $1",
+        [id]
+      )
+
+    key_id
+  end
+
+  defp key_id_in_schema(schema_name, id) do
+    %{rows: [[key_id]]} =
+      SQL.query!(
+        TestRepo,
+        "SELECT get_byte(secret, 1) FROM #{schema_name}.ecto_encrypted_records WHERE id = $1",
         [id]
       )
 

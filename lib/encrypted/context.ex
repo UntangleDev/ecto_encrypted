@@ -6,6 +6,11 @@ defmodule Encrypted.Context do
   @aad_domain "ecto_encrypted/aad/v1"
 
   @spec resolve!(Params.t()) :: {binary(), binary()}
+  def resolve!(%Params{key_context: {table, field}})
+      when is_binary(table) and table != "" and is_binary(field) and field != "" do
+    {table, field}
+  end
+
   def resolve!(%Params{key_context: {table, field}}) do
     normalize!(table, field)
   end
@@ -15,6 +20,9 @@ defmodule Encrypted.Context do
     storage_field = schema.__schema__(:field_source, field)
     normalize!(table, storage_field)
   end
+
+  @spec format_location({binary(), binary()}) :: binary()
+  def format_location({table, field}), do: "#{table}.#{field}"
 
   @spec aad({binary(), binary()}) :: binary()
   def aad({table, field}) do

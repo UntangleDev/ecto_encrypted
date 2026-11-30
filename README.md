@@ -73,8 +73,8 @@ The type resolves keys when it encrypts or decrypts data. It does not resolve a
 key while compiling the schema. A missing or malformed key raises
 `Encrypted.Error`, and the error does not include key material.
 
-Applications may declare `:keys` and `:active_key_id` on one field when that
-field needs a separate ring:
+Applications may declare `:keys` and `:active_key_id` together on one field
+when that field needs a separate ring:
 
 ```elixir
 field :medical_note, Encrypted,
@@ -85,8 +85,9 @@ field :medical_note, Encrypted,
   redact: true
 ```
 
-Prefer runtime application configuration for the common ring. A literal key in
-a schema becomes part of compiled application code.
+Declaring only `:keys` or only `:active_key_id` on a field fails schema
+compilation. Prefer runtime application configuration for the common ring. A
+literal key in a schema becomes part of compiled application code.
 
 ## Schema and migration
 
@@ -134,11 +135,12 @@ redact application logs that interpolate the plaintext directly.
 are encrypted and produce a valid envelope with an empty ciphertext segment.
 Non-binary values fail the Ecto cast.
 
-Embedded schemas are not supported. Their JSON representation cannot carry
-arbitrary envelope bytes without a separate binary-encoding contract. Declaring
-an encrypted field inside `embedded_schema` raises while the schema compiles.
-Calling `Ecto.Type.embedded_dump/3` for this type also raises. Store the encrypted
-value in a database `:binary` field.
+Embedded schemas, composite types (`{:array, Encrypted}` and `{:map, Encrypted}`),
+non-nil `:default` values, `primary_key: true`, and `virtual: true` are not
+supported. Declaring any of them raises while the schema compiles. Calling
+`Ecto.Type.embedded_dump/3` or `Ecto.Type.embedded_load/3` for this type also
+raises. Store each encrypted value in its own database `:binary` column, and
+assign default plaintext in a changeset.
 
 Every dump generates a new random IV. Dumping the same plaintext twice
 therefore produces different bytes. Equality predicates over the encrypted
@@ -292,9 +294,10 @@ Deploy in this order:
 6. Remove the old key only after every field and every deployment scope that
    used its ID has completed the second scan.
 
-The runner requires one primary key. It reads rows in primary-key order and
-uses one transaction per batch. Each update includes the primary key and the
-old ciphertext bytes in its `WHERE` clause. If another writer changes the
+The runner requires one primary key. It reads rows in primary-key order,
+decrypts and re-encrypts each batch outside a write transaction, and commits
+the batch updates in one transaction. Each update includes the primary key and
+the old ciphertext bytes in its `WHERE` clause. If another writer changes the
 field after the runner reads it, the bytes no longer match and the runner
 leaves the newer value intact. The next run examines that row again.
 
@@ -314,8 +317,8 @@ Encrypted.Rotate.run(
 ```
 
 The runner rejects joins, ordering, grouping, limits, offsets, explicit locks,
-and other structural expressions because they can change keyset pagination or
-the set of rows updated.
+table-name overrides, and other structural expressions because they can change
+keyset pagination or the set of rows updated.
 
 ## Failure semantics
 
@@ -329,15 +332,26 @@ turns tampering into `nil` and never skips a damaged row.
 | `:authentication_failed` | The ciphertext, context, or key does not match. Restore trusted bytes and verify the configured context and key. |
 | `:malformed_envelope` | The stored value is shorter than the v1 header. Restore the original ciphertext. |
 | `{:unknown_version, version}` | The running code does not support the stored version. Deploy compatible code or restore a compatible value. |
-| `{:unknown_key_id, id}` | The key ring does not contain the envelope's ID. Restore that key before loading or rotating the field. |
+| `{:unknown_key_id, id}` | The key ring does not contain the envelope's ID or the configured active ID. Restore that key before loading, encrypting, or rotating the field. |
 | `:invalid_key` | A resolved key is not 32 raw bytes or 64 hexadecimal digits. Correct the runtime secret. |
+| `:invalid_key_source` | A configured key source is invalid, or `:master_key` is missing or set to `:default`. Configure a valid key source at runtime. |
+| `:missing_key_ring` | `config :ecto_encrypted, :keys` is not set. Configure the runtime key ring. |
+| `:invalid_key_ring` | `config :ecto_encrypted, :keys` is not a non-empty map of integer IDs `0..255`. Correct the runtime key ring. |
+| `:missing_active_key_id` | `config :ecto_encrypted, :active_key_id` is not set. Configure the active key ID before encrypting data. |
+| `:invalid_active_key_id` | `config :ecto_encrypted, :active_key_id` is not an integer from `0` through `255`. Correct the runtime active key ID. |
+| `{:environment_variable_missing, name}` | The configured `{:system, name}` environment variable is not set. Restore it before using the field. |
+| `{:invalid_key_context, :table \| :field}` | The table or storage-column context is empty or does not implement `String.Chars`. Fix the schema source or `key_context`. |
+| `:rotation_transaction_failed` | A batch update transaction rolled back during rotation. Verify database availability and rerun rotation. |
+| `{:rotation_updated_multiple_rows, count}` | One primary-key update matched more than one row during rotation. Stop the run and verify the primary-key constraint. |
 
-`ArgumentError` reports programmer misuse such as an unknown type option,
-invalid key ID, unsupported rotation query shape, or invalid batch size.
+`ArgumentError` reports programmer misuse such as an unknown or unsupported
+field option, invalid compile-time key ID or key source, unsupported rotation
+query shape, or invalid batch size.
 
 Errors never include plaintext, key material, or a complete ciphertext. They
-may include a key ID or environment-variable name because operators need those
-identifiers to restore configuration.
+may include a table name, storage-column name, key ID, environment-variable
+name, or (during rotation) the row primary key because operators need those
+identifiers to locate damaged data or restore configuration.
 
 ## Threat model
 
@@ -347,9 +361,10 @@ context, or column context before returning plaintext.
 
 Context binding prevents a database writer from moving a ciphertext to another
 table or column and obtaining a valid load. It does not bind the ciphertext to
-a row identity. An attacker may move a ciphertext between rows in the same
-column. The package also does not detect deletion or replay of an older valid
-ciphertext in the same column.
+a row identity or a PostgreSQL schema prefix. An attacker may move a ciphertext
+between rows in the same column, or between tables that share the same name
+under different PostgreSQL schema prefixes. The package also does not detect
+deletion or replay of an older valid ciphertext in the same column.
 
 The envelope exposes the plaintext length because the ciphertext has the same
 length. It also exposes the format version and key ID. Database indexes,

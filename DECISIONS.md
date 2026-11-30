@@ -5,15 +5,16 @@ wire contract.
 
 ## Optimistic rotation instead of row locks
 
-`Encrypted.Rotate` reads a batch without `FOR UPDATE`, decrypts each
-old envelope, and updates with both the primary key and old ciphertext in the
+`Encrypted.Rotate` reads a batch without `FOR UPDATE`, decrypts and re-encrypts
+each old envelope outside a write transaction, and then commits the batch
+updates in one transaction with both the primary key and old ciphertext in each
 predicate. The database writes only when the stored bytes remain unchanged.
 
 This package can use that check because it reads the exact ciphertext bytes
 stored in PostgreSQL. A concurrent application write changes those bytes, even
-when it writes the same plaintext, because encryption uses a new IV. Holding
-row locks during cryptography would increase write contention without adding a
-stronger stale-write defence.
+when it writes the same plaintext, because encryption uses a new IV. Running
+cryptography outside the write transaction avoids holding row locks during
+decryption and encryption without weakening stale-write defence.
 
 A skipped concurrent write may still use an old key if an old application
 instance remains active. Operators must deploy the new active key to every

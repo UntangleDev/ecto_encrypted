@@ -36,7 +36,7 @@ defmodule Encrypted do
 
   use Ecto.ParameterizedType
 
-  alias Encrypted.{Key, KeyRing, Params, Runtime}
+  alias Encrypted.{Key, KeyRing, Params, Runtime, SchemaCheck}
 
   @type key_source ::
           :default
@@ -124,31 +124,19 @@ defmodule Encrypted do
 
     schema = Keyword.fetch!(options, :schema)
     field = Keyword.fetch!(options, :field)
-    keys = Keyword.get(options, :keys, :default)
-    active_key_id = Keyword.get(options, :active_key_id, :default)
-    key_context = Keyword.get(options, :key_context)
 
     unless is_atom(schema) and is_atom(field) do
       raise ArgumentError, "encrypted fields require atom :schema and :field options"
     end
 
     reject_embedded_schema!(schema)
+    validate_supported_field_options!(schema, field, options)
     validate_redaction!(schema, field, options)
 
-    if keys != :default do
-      KeyRing.validate_keys!(keys)
-    end
+    {keys, active_key_id} = validate_key_ring_options!(schema, field, options)
+    key_context = validate_key_context!(Keyword.get(options, :key_context))
 
-    if active_key_id != :default do
-      KeyRing.validate_key_id!(active_key_id)
-    end
-
-    if is_map(keys) and active_key_id != :default and not Map.has_key?(keys, active_key_id) do
-      raise ArgumentError,
-            "encrypted field active_key_id #{active_key_id} is absent from the declared keys"
-    end
-
-    validate_key_context!(key_context)
+    register_schema_check(schema)
 
     %Params{
       schema: schema,
@@ -211,11 +199,82 @@ defmodule Encrypted do
     end
   end
 
-  defp validate_key_context!(nil), do: :ok
-  defp validate_key_context!({_table, _field}), do: :ok
+  defp validate_supported_field_options!(schema, field, options) do
+    if Keyword.get(options, :primary_key) not in [nil, false] do
+      raise ArgumentError,
+            "Encrypted does not support primary_key: true on #{inspect(schema)}.#{field}; " <>
+              "non-deterministic encryption cannot be queried by equality"
+    end
+
+    if Keyword.get(options, :virtual) not in [nil, false] do
+      raise ArgumentError,
+            "Encrypted does not support virtual: true on #{inspect(schema)}.#{field}; " <>
+              "store encrypted values in a database :binary field"
+    end
+
+    # Ecto validates non-nil defaults by calling Ecto.Type.dump/2 during schema
+    # compilation, before schema.__schema__/1 exists and before runtime keys are
+    # available. Reject non-nil defaults here with a clear compile-time error.
+    if not is_nil(Keyword.get(options, :default)) do
+      raise ArgumentError,
+            "encrypted field #{inspect(schema)}.#{field} does not support a non-nil :default; " <>
+              "assign default plaintext in a changeset instead"
+    end
+  end
+
+  defp validate_key_ring_options!(schema, field, options) do
+    case {Keyword.fetch(options, :keys), Keyword.fetch(options, :active_key_id)} do
+      {:error, :error} ->
+        {:default, :default}
+
+      {{:ok, keys}, {:ok, active_key_id}} ->
+        KeyRing.validate_keys!(keys)
+        KeyRing.validate_key_id!(active_key_id)
+
+        unless Map.has_key?(keys, active_key_id) do
+          raise ArgumentError,
+                "encrypted field active_key_id #{active_key_id} is absent from the declared keys"
+        end
+
+        {keys, active_key_id}
+
+      {{:ok, _keys}, :error} ->
+        raise ArgumentError,
+              "encrypted field #{inspect(schema)}.#{field} declares :keys without :active_key_id; " <>
+                "set both options or configure the key ring at runtime"
+
+      {:error, {:ok, _active_key_id}} ->
+        raise ArgumentError,
+              "encrypted field #{inspect(schema)}.#{field} declares :active_key_id without :keys; " <>
+                "set both options or configure the key ring at runtime"
+    end
+  end
+
+  defp validate_key_context!(nil), do: nil
+
+  defp validate_key_context!({table, field}) do
+    {
+      validate_context_part!(table, :table),
+      validate_context_part!(field, :field)
+    }
+  end
 
   defp validate_key_context!(_key_context) do
     raise ArgumentError, "encrypted field key_context must be a {table, field} tuple"
+  end
+
+  defp validate_context_part!(value, part) do
+    unless String.Chars.impl_for(value) do
+      raise ArgumentError, "encrypted field key_context #{part} must implement String.Chars"
+    end
+
+    normalized = to_string(value)
+
+    if normalized == "" do
+      raise ArgumentError, "encrypted field key_context #{part} cannot be empty"
+    end
+
+    normalized
   end
 
   defp validate_redaction!(schema, field, options) do
@@ -235,12 +294,28 @@ defmodule Encrypted do
   end
 
   defp reject_embedded_schema!(schema) do
-    if Module.open?(schema) and
-         not is_nil(Module.get_attribute(schema, :ecto_schema_defined)) and
-         not schema_has_metadata_field?(schema) do
+    embedded_compiling? =
+      Module.open?(schema) and
+        not is_nil(Module.get_attribute(schema, :ecto_schema_defined)) and
+        not schema_has_metadata_field?(schema)
+
+    embedded_compiled? =
+      not Module.open?(schema) and
+        Code.ensure_loaded?(schema) and
+        function_exported?(schema, :__schema__, 1) and
+        is_nil(schema.__schema__(:source))
+
+    if embedded_compiling? or embedded_compiled? do
       raise ArgumentError,
             "Encrypted does not support fields in embedded schemas; " <>
               "store the encrypted value in a database :binary field"
+    end
+  end
+
+  defp register_schema_check(schema) do
+    if Module.open?(schema) and
+         SchemaCheck not in List.wrap(Module.get_attribute(schema, :after_compile)) do
+      Module.put_attribute(schema, :after_compile, SchemaCheck)
     end
   end
 

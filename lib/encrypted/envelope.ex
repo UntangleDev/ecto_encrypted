@@ -34,10 +34,13 @@ defmodule Encrypted.Envelope do
     <<@version, key_id, iv::binary, tag::binary, ciphertext::binary>>
   end
 
-  @spec decode!(binary()) :: t()
+  @spec decode!(binary(), binary() | nil) :: t()
+  def decode!(ciphertext, location \\ nil)
+
   def decode!(
         <<@version, key_id, iv::binary-size(@iv_bytes), tag::binary-size(@tag_bytes),
-          ciphertext::binary>>
+          ciphertext::binary>>,
+        _location
       ) do
     %__MODULE__{
       version: @version,
@@ -48,18 +51,23 @@ defmodule Encrypted.Envelope do
     }
   end
 
-  def decode!(<<version, _rest::binary>>) when version != @version do
+  def decode!(<<version, _rest::binary>>, location) when version != @version do
     raise Error,
       reason: {:unknown_version, version},
       message:
-        "encrypted field envelope uses unsupported version #{version}; " <>
+        "encrypted field envelope#{location_suffix(location)} uses unsupported version #{version}; " <>
           "deploy code that supports this version or restore a compatible ciphertext"
   end
 
-  def decode!(ciphertext) when is_binary(ciphertext) and byte_size(ciphertext) < @header_bytes do
+  def decode!(ciphertext, location)
+      when is_binary(ciphertext) and byte_size(ciphertext) < @header_bytes do
     raise Error,
       reason: :malformed_envelope,
       message:
-        "encrypted field envelope is malformed; restore the original ciphertext from a trusted backup"
+        "encrypted field envelope#{location_suffix(location)} is malformed; " <>
+          "restore the original ciphertext from a trusted backup"
   end
+
+  defp location_suffix(nil), do: ""
+  defp location_suffix(location), do: " for #{location}"
 end

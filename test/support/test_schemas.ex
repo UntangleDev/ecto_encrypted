@@ -137,3 +137,60 @@ defmodule Encrypted.PlainRecord do
     field(:secret, :binary)
   end
 end
+
+defmodule Encrypted.CustomSourceRecord do
+  use Ecto.Schema
+
+  schema "ecto_encrypted_records" do
+    field(:email, Encrypted,
+      source: :secret,
+      keys: %{1 => {Encrypted.TestKeys, :key_one, []}},
+      active_key_id: 1,
+      redact: true
+    )
+  end
+end
+
+defmodule Encrypted.PrefixedRecordV1 do
+  use Ecto.Schema
+
+  @schema_prefix "ecto_encrypted_tenant_a"
+  schema "ecto_encrypted_records" do
+    field(:secret, Encrypted,
+      keys: %{
+        1 => {Encrypted.TestKeys, :key_one, []},
+        2 => {Encrypted.TestKeys, :key_two, []}
+      },
+      active_key_id: 1,
+      redact: true
+    )
+
+    field(:category, :string)
+  end
+end
+
+defmodule Encrypted.PrefixedRecordV2 do
+  use Ecto.Schema
+
+  @schema_prefix "ecto_encrypted_tenant_a"
+  schema "ecto_encrypted_records" do
+    field(:secret, Encrypted,
+      keys: %{
+        1 => {Encrypted.TestKeys, :key_one, []},
+        2 => {Encrypted.TestKeys, :key_two, []}
+      },
+      active_key_id: 2,
+      redact: true
+    )
+
+    field(:category, :string)
+  end
+end
+
+defmodule Encrypted.EmbeddedTestRecord do
+  use Ecto.Schema
+
+  embedded_schema do
+    field(:name, :string)
+  end
+end

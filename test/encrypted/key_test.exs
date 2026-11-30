@@ -90,5 +90,28 @@ defmodule Encrypted.KeyTest do
     assert error.reason == {:invalid_key_context, :table}
   end
 
+  test "empty system environment variable names are rejected" do
+    error =
+      assert_raise Error, fn ->
+        Key.resolve!({:system, ""})
+      end
+
+    assert error.reason == :invalid_key_source
+  end
+
+  test "validates key source shapes without resolving them" do
+    assert Key.valid_source_shape?(:default)
+    assert Key.valid_source_shape?("unused")
+    assert Key.valid_source_shape?({:system, "MY_KEY"})
+    assert Key.valid_source_shape?({__MODULE__, :test_key, []})
+    assert Key.valid_source_shape?(fn -> @master_key end)
+
+    refute Key.valid_source_shape?({:env, "MY_KEY"})
+    refute Key.valid_source_shape?({:system, ""})
+    refute Key.valid_source_shape?({:system, :MY_KEY})
+    refute Key.valid_source_shape?(fn _arg -> @master_key end)
+    refute Key.valid_source_shape?(123)
+  end
+
   def test_key, do: @master_key
 end

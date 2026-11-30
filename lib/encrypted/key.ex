@@ -20,14 +20,42 @@ defmodule Encrypted.Key do
     table = Packing.context_part!(table, :table)
     field = Packing.context_part!(field, :field)
     master_key = decode!(master_key, "master key")
-    info = Packing.pack([@key_domain, table, field])
 
+    derive_normalized!(master_key, {table, field})
+  end
+
+  @spec derive_normalized!(binary(), {binary(), binary()}) :: binary()
+  def derive_normalized!(master_key, {table, field})
+      when is_binary(master_key) and byte_size(master_key) == @key_bytes and
+             is_binary(table) and is_binary(field) do
+    info = Packing.pack([@key_domain, table, field])
     hkdf_sha384(master_key, @hkdf_salt, info, @key_bytes)
   end
+
+  @spec valid_source_shape?(term()) :: boolean()
+  def valid_source_shape?(:default), do: true
+  def valid_source_shape?(key) when is_binary(key), do: true
+
+  def valid_source_shape?({:system, variable}) when is_binary(variable) and variable != "",
+    do: true
+
+  def valid_source_shape?({module, function, arguments})
+      when is_atom(module) and is_atom(function) and is_list(arguments),
+      do: true
+
+  def valid_source_shape?(resolver) when is_function(resolver, 0), do: true
+  def valid_source_shape?(_source), do: false
 
   @spec resolve!(source()) :: binary()
   def resolve!(:default) do
     case Application.fetch_env(:ecto_encrypted, :master_key) do
+      {:ok, :default} ->
+        raise Error,
+          reason: :invalid_key_source,
+          message:
+            "config :ecto_encrypted, :master_key cannot be :default; " <>
+              "configure a key, {:system, name}, a zero-arity function, or an MFA tuple"
+
       {:ok, source} ->
         resolve!(source)
 
@@ -38,7 +66,7 @@ defmodule Encrypted.Key do
     end
   end
 
-  def resolve!({:system, variable}) when is_binary(variable) do
+  def resolve!({:system, variable}) when is_binary(variable) and variable != "" do
     case System.fetch_env(variable) do
       {:ok, key} ->
         decode!(key, "master key from #{variable}")
