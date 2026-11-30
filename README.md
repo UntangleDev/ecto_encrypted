@@ -28,7 +28,7 @@ Add `ecto_encrypted` to `mix.exs`:
 ```elixir
 def deps do
   [
-    {:ecto_encrypted, "~> 0.1"}
+    {:ecto_encrypted, "~> 0.2"}
   ]
 end
 ```

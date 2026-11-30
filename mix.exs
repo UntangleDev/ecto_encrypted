@@ -2,7 +2,7 @@ defmodule EctoEncrypted.MixProject do
   use Mix.Project
 
   @source_url "https://github.com/UntangleDev/ecto_encrypted"
-  @version "0.1.0"
+  @version "0.2.0"
 
   def project do
     [
