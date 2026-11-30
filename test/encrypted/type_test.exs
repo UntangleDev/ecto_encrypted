@@ -271,13 +271,12 @@ defmodule Encrypted.TypeTest do
     defmodule #{inspect(nil_module)} do
       use Ecto.Schema
 
-      @derive_inspect_for_redacted_fields false
       schema "nil_default_records" do
         field :secret, Encrypted,
           keys: %{1 => String.duplicate("00", 32)},
           active_key_id: 1,
           default: nil,
-          redact: true
+          redact: false
       end
     end
     """
@@ -331,9 +330,8 @@ defmodule Encrypted.TypeTest do
       defmodule #{inspect(composite_module)} do
         use Ecto.Schema
 
-        @derive_inspect_for_redacted_fields false
         schema "composite_encrypted_records" do
-          field :secret, #{type_expr}, redact: true
+          field :secret, #{type_expr}, redact: false
         end
       end
       """
